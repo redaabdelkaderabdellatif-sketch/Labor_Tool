@@ -479,3 +479,135 @@
   scan();
   new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
 })();
+
+
+/* Inventory Cost final sheet: transfers minus refunds (scoped override). */
+(function () {
+  if (!document.getElementById('btn-process') || typeof parseFile !== 'function' || typeof state === 'undefined') return;
+
+  function invNumber(value) {
+    return Number(String(value ?? '').replace(/,/g, '')) || 0;
+  }
+
+  function invFinalSourceDocs(raw, fallbackItems) {
+    let headerIndex = -1, sourceColumn = -1, movementColumn = -1;
+    for (let i = 0; i < Math.min(15, raw.length); i++) {
+      const row = raw[i] || [];
+      sourceColumn = row.findIndex(value => String(value ?? '').trim() === 'المستندات المصدرية');
+      movementColumn = row.findIndex(value => String(value ?? '').trim() === 'نوع الحركة');
+      if (sourceColumn >= 0 || movementColumn >= 0) { headerIndex = i; break; }
+    }
+    const byDoc = new Map();
+    if (headerIndex >= 0) {
+      for (const row of raw.slice(headerIndex + 1)) {
+        const doc = String(row && row[0] || '').trim();
+        if (!doc) continue;
+        const source = sourceColumn >= 0 ? String(row[sourceColumn] ?? '') : '';
+        const movement = movementColumn >= 0 ? String(row[movementColumn] ?? '').toUpperCase() : '';
+        byDoc.set(doc, {
+          sourceDocs: source ? source.split('|').map(x => x.trim()).filter(Boolean) : [doc],
+          movement
+        });
+      }
+    }
+    return fallbackItems.map(item => {
+      const meta = byDoc.get(String(item.doc || '').trim()) || { sourceDocs: [item.doc], movement: '' };
+      const type = meta.movement.includes('REFUND') ? 'return' : (meta.movement.includes('TRANSFER - REFUND') || meta.movement.includes('NET') ? 'net' : 'net');
+      return { ...item, sourceDocs: meta.sourceDocs, type };
+    });
+  }
+
+  function invBuildNet(items) {
+    const groups = new Map();
+    for (const item of items) {
+      const reference = typeof ucCanonicalRef === 'function' ? ucCanonicalRef(String(item.ref || '').trim()) : String(item.ref || '').trim();
+      const code = typeof normalizeCode === 'function' ? normalizeCode(item.code) : String(item.code || '').trim();
+      const unit = String(item.unit || '').trim().toUpperCase();
+      const key = [reference, code, unit].join('|');
+      if (!groups.has(key)) groups.set(key, {
+        doc: item.doc, sourceDocs: new Set(), ref: reference, code: item.code, desc: item.desc,
+        unit: item.unit, qty: 0, amount: 0, price: item.price
+      });
+      const row = groups.get(key);
+      (Array.isArray(item.sourceDocs) && item.sourceDocs.length ? item.sourceDocs : [item.doc]).forEach(doc => {
+        if (doc) row.sourceDocs.add(doc);
+      });
+      if (!row.desc && item.desc) row.desc = item.desc;
+      if (!row.unit && item.unit) row.unit = item.unit;
+      const sign = item.type === 'return' ? -1 : 1;
+      const net = item.type === 'net';
+      row.qty += net ? invNumber(item.qty) : sign * Math.abs(invNumber(item.qty));
+      row.amount += net ? invNumber(item.amount) : sign * Math.abs(invNumber(item.amount));
+    }
+    return Array.from(groups.values()).map(row => {
+      const sourceDocs = Array.from(row.sourceDocs);
+      return { ...row, doc: sourceDocs[0] || row.doc, sourceDocs, price: row.qty ? row.amount / row.qty : row.price, type: 'net' };
+    });
+  }
+
+  window.processFiles = async function () {
+    try {
+      document.getElementById('log').innerHTML = '';
+      setProgress(0);
+      log('Starting net calculation: Transfers − Refunds...', 'info');
+
+      const transfer = parseFile('t', state.t.raw);
+      let refunds = { parsed: [], docs: 0, items: 0 };
+      if (state.r) refunds = parseFile('r', state.r.raw);
+      setProgress(40);
+
+      let existing = [], existingDocs = new Set();
+      if (state.n) {
+        const parsed = parseFile('n', state.n.raw);
+        existing = invFinalSourceDocs(state.n.raw, parsed.parsed);
+        existing.forEach(item => (item.sourceDocs || [item.doc]).forEach(doc => existingDocs.add(doc)));
+      }
+
+      const newTransfers = transfer.parsed.filter(item => !existingDocs.has(item.doc));
+      const newRefunds = refunds.parsed.filter(item => !existingDocs.has(item.doc));
+      const allItems = [...existing, ...newTransfers, ...newRefunds];
+      const finalItems = invBuildNet(allItems);
+      state.result = finalItems;
+
+      const allDocs = new Set(allItems.flatMap(item => item.sourceDocs || [item.doc]));
+      document.getElementById('r-transfers').textContent = new Set(newTransfers.map(item => item.doc)).size;
+      document.getElementById('r-returns').textContent = new Set(newRefunds.map(item => item.doc)).size;
+      document.getElementById('r-total-docs').textContent = allDocs.size;
+      document.getElementById('r-total-rows').textContent = finalItems.length;
+
+      const tbody = document.getElementById('preview-body');
+      tbody.innerHTML = '';
+      finalItems.slice(0, 50).forEach(item => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td><span class="tag tag-t">Net</span></td>' +
+          '<td>' + item.doc + '</td><td>' + item.ref + '</td><td>' + item.code + '</td>' +
+          '<td style="max-width:200px;overflow:hidden;text-overflow:ellipsis">' + item.desc + '</td>' +
+          '<td>' + item.qty.toLocaleString('en-US') + '</td><td>' + item.unit + '</td>' +
+          '<td>' + item.price.toLocaleString('en-US',{minimumFractionDigits:4}) + '</td>' +
+          '<td>' + item.amount.toLocaleString('en-US',{minimumFractionDigits:4}) + '</td>';
+        tbody.appendChild(tr);
+      });
+      setProgress(100);
+      log('Completed: ' + finalItems.length + ' net row(s) after Transfers − Refunds.', 'ok');
+      document.getElementById('result-card').classList.add('show');
+    } catch (error) {
+      log('Net calculation could not complete: ' + (error && error.message ? error.message : 'Unknown error'), 'err');
+      console.error(error);
+    }
+  };
+
+  window.downloadResult = function () {
+    if (!state.result) return;
+    const headers = ['رقم المستند','رقم المرجع','تاريخ و رمز الصنف','بيان الوارد من مخزن','صافي الكميات','الوحده','السعر','صافي المبلغ','رقم المرجع','نوع الحركة','المستندات المصدرية'];
+    const rows = [headers, ...state.result.map(item => [
+      item.doc,item.ref,item.code,item.desc,item.qty,item.unit,item.price,item.amount,item.ref,'TRANSFER - REFUND',(item.sourceDocs || [item.doc]).join(' | ')
+    ])];
+    const workbook = XLSX.utils.book_new();
+    const worksheet = XLSX.utils.aoa_to_sheet(rows);
+    worksheet['!cols'] = [{wch:14},{wch:14},{wch:14},{wch:40},{wch:14},{wch:14},{wch:12},{wch:16},{wch:14},{wch:20},{wch:42}];
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'قائمة تحويل المخزون');
+    const today = new Date().toISOString().split('T')[0];
+    XLSX.writeFile(workbook, 'النهائي_' + today + '.xlsx');
+    log('Downloaded net final file: النهائي_' + today + '.xlsx', 'ok');
+  };
+})();
